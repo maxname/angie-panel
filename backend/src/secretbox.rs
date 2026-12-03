@@ -82,11 +82,21 @@ pub fn is_sealed(value: &str) -> bool {
 /// Seal a credential: `enc:v1:<hex(nonce ‖ ciphertext+tag)>`. A fresh random
 /// nonce per call — never reuse one with the same key.
 pub fn seal(key: &[u8; KEY_LEN], plaintext: &str) -> anyhow::Result<String> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|e| anyhow!("generating a nonce: {e}"))?;
+    seal_with_nonce(key, nonce, plaintext)
+}
+
+/// The deterministic half of [`seal`]. Private on purpose: callers must never
+/// pick the nonce. It exists so the stored format can be pinned by a test.
+fn seal_with_nonce(
+    key: &[u8; KEY_LEN],
+    nonce: [u8; NONCE_LEN],
+    plaintext: &str,
+) -> anyhow::Result<String> {
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+        .encrypt(&Nonce::from(nonce), plaintext.as_bytes())
         .map_err(|_| anyhow!("sealing a credential failed"))?;
     let mut blob = Vec::with_capacity(NONCE_LEN + ct.len());
     blob.extend_from_slice(&nonce);
@@ -105,9 +115,12 @@ pub fn open(key: &[u8; KEY_LEN], value: &str) -> anyhow::Result<String> {
         return Err(anyhow!("sealed credential is truncated"));
     }
     let (nonce, ct) = blob.split_at(NONCE_LEN);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let nonce: [u8; NONCE_LEN] = nonce
+        .try_into()
+        .map_err(|_| anyhow!("sealed credential is truncated"))?;
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let pt = cipher
-        .decrypt(Nonce::from_slice(nonce), ct)
+        .decrypt(&Nonce::from(nonce), ct)
         .map_err(|_| anyhow!("cannot open credential — wrong secret.key?"))?;
     String::from_utf8(pt).context("credential is not valid UTF-8")
 }
@@ -177,5 +190,64 @@ mod tests {
         bytes[last] = if bytes[last] == b'0' { b'1' } else { b'0' };
         let tampered = String::from_utf8(bytes).unwrap();
         assert!(open(&key, &tampered).is_err());
+    }
+
+    /// Values sealed by the released panel (chacha20poly1305 0.10.1) with the
+    /// key 00 01 … 1f. They are what sits in users' `panel.db` today, so they
+    /// are frozen: never regenerate them to make a failing test pass — a
+    /// failure here means existing installs can no longer read their
+    /// credentials.
+    const SEALED_BY_0_10: &[(&str, &str)] = &[
+        (
+            "CF_Token-super-secret",
+            "enc:v1:d4d05731787c1a008228a3209b2761c46ef196c62de9bce230917637\
+             bf7aa695a43b35e48a0124eae42e4131410343a3d5",
+        ),
+        (
+            "ключ-🔑 with spaces = and \"quotes\"",
+            "enc:v1:37a019039b4161448191ef006c24543b7edbb2aabfbdfddbabd90be0\
+             281ebbecaad0565e6e0df095fb7a102769c9f4893753d4f1088c02b47bc25d9d\
+             acc6d7a6640f28a6",
+        ),
+        (
+            "",
+            "enc:v1:bb9b87ac4d01c12c63fdc26095c8c776b91097d29d80b362161cd73b",
+        ),
+    ];
+
+    fn vector_key() -> [u8; KEY_LEN] {
+        std::array::from_fn(|i| i as u8)
+    }
+
+    #[test]
+    fn opens_values_sealed_by_chacha20poly1305_0_10() {
+        let key = vector_key();
+        for (plaintext, sealed) in SEALED_BY_0_10 {
+            assert_eq!(open(&key, sealed).unwrap(), *plaintext);
+        }
+    }
+
+    #[test]
+    fn stored_format_is_byte_identical_to_0_10() {
+        let key = vector_key();
+        for (plaintext, sealed) in SEALED_BY_0_10 {
+            // Re-seal under the nonce the old build drew: the whole stored
+            // string — prefix, hex case, nonce ‖ ciphertext ‖ tag layout —
+            // must come out exactly as the old build wrote it.
+            let blob = hex::decode(sealed.strip_prefix(PREFIX).unwrap()).unwrap();
+            let nonce: [u8; NONCE_LEN] = blob[..NONCE_LEN].try_into().unwrap();
+            assert_eq!(blob.len(), NONCE_LEN + plaintext.len() + 16);
+            assert_eq!(seal_with_nonce(&key, nonce, plaintext).unwrap(), *sealed);
+        }
+    }
+
+    #[test]
+    fn frozen_vectors_still_authenticate() {
+        // Guards the vectors themselves: a wrong key must not open them.
+        let mut key = vector_key();
+        key[0] ^= 1;
+        for (_, sealed) in SEALED_BY_0_10 {
+            assert!(open(&key, sealed).is_err());
+        }
     }
 }
