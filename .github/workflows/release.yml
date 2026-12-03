@@ -24,7 +24,7 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Read package version
         id: package-version
@@ -90,7 +90,7 @@ jobs:
             rpm_arch: x86_64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Validate release ref
         id: validate-ref
@@ -287,7 +287,7 @@ jobs:
           # reliably carry.
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: .exe }
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # dtolnay bootstraps rustup where the image has none (windows-11-arm);
       # the version actually used is the one pinned in rust-toolchain.toml.
@@ -451,7 +451,7 @@ jobs:
       GPG_PASSPHRASE: ${{ github.event_name != 'workflow_dispatch' && secrets.GPG_PASSPHRASE || '' }}
     steps:
       # Needed for packaging/install.sh.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v8
         with:
@@ -535,7 +535,7 @@ jobs:
     env:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # The checksums are already computed and signed in the release; read them
       # back rather than recomputing, so the formula pins exactly what shipped.
