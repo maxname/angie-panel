@@ -26,11 +26,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use hickory_resolver::config::{
-    LookupIpStrategy, NameServerConfig, NameServerConfigGroup, Protocol, ResolverConfig,
-    ResolverOpts,
+    ConnectionConfig, LookupIpStrategy, NameServerConfig, ResolverConfig, ResolverOpts, CLOUDFLARE,
 };
+use hickory_resolver::lookup::Lookup;
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::NetError;
+use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{RData, RecordType};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::TokioResolver;
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
@@ -236,10 +239,13 @@ async fn wait_for_txt_propagation(fqdn: &str, value: &str, base_domain: &str) ->
     // v4-only public meta-resolver to discover the zone's authoritative NS and
     // their addresses. Many self-hosted boxes have no working IPv6, and trying
     // AAAA there just wastes time.
-    let mut opts = ResolverOpts::default();
-    opts.ip_strategy = LookupIpStrategy::Ipv4Only;
-    opts.cache_size = 0;
-    let meta = TokioAsyncResolver::tokio(ResolverConfig::cloudflare(), opts.clone());
+    let opts = resolver_opts();
+    // Cloudflare's 1.1.1.1 / 1.0.0.1 (+ their v6 twins), plain UDP with TCP
+    // fallback on port 53.
+    let meta = match build_resolver(ResolverConfig::udp_and_tcp(&CLOUDFLARE), &opts) {
+        Ok(r) => r,
+        Err(e) => return resolver_unavailable(e, start),
+    };
 
     // One resolver per authoritative NS. The CA may query ANY of the zone's
     // nameservers, and slow providers publish inconsistently across them
@@ -247,8 +253,11 @@ async fn wait_for_txt_propagation(fqdn: &str, value: &str, base_domain: &str) ->
     // while the CA hit a lagging one and failed). So we require the value on
     // EVERY authoritative server before telling Angie to proceed. If the NS
     // can't be discovered, fall back to the recursive meta-resolver.
-    let ns_resolvers = authoritative_ns_resolvers(&meta, base_domain, &opts).await;
-    let resolvers: Vec<&TokioAsyncResolver> = if ns_resolvers.is_empty() {
+    let ns_resolvers = match authoritative_ns_resolvers(&meta, base_domain, &opts).await {
+        Ok(r) => r,
+        Err(e) => return resolver_unavailable(e, start),
+    };
+    let resolvers: Vec<&TokioResolver> = if ns_resolvers.is_empty() {
         vec![&meta]
     } else {
         ns_resolvers.iter().collect()
@@ -278,22 +287,96 @@ async fn wait_for_txt_propagation(fqdn: &str, value: &str, base_domain: &str) ->
     }
 }
 
+/// Options shared by the meta-resolver and the per-NS resolvers.
+fn resolver_opts() -> ResolverOpts {
+    let mut opts = ResolverOpts::default();
+    opts.ip_strategy = LookupIpStrategy::Ipv4Only;
+    // No caching at all: we poll for a record that is about to appear, so a
+    // cached "no record" would defeat the whole wait.
+    opts.cache_size = 0;
+    // Plain DNS without an EDNS OPT record, as this check has always sent
+    // (hickory-resolver 0.26 flipped the default to on).
+    opts.edns0 = false;
+    opts
+}
+
+/// Build a resolver over `cfg`. Fails only if the resolver cannot be set up at
+/// all (never on a lookup), which no plain UDP/TCP configuration does today.
+fn build_resolver(cfg: ResolverConfig, opts: &ResolverOpts) -> Result<TokioResolver, NetError> {
+    TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default())
+        .with_options(opts.clone())
+        .build()
+}
+
+/// A resolver could not even be constructed, so nothing can be confirmed.
+/// Report "not confirmed" rather than skipping a nameserver: the caller logs
+/// it the same way as a timeout.
+fn resolver_unavailable(e: NetError, start: Instant) -> Propagation {
+    tracing::error!(error = %e, "ACME hook: cannot build a DNS resolver for the TXT check");
+    Propagation {
+        confirmed: false,
+        waited: start.elapsed(),
+    }
+}
+
+/// The record data that answers `lookup`'s own question: records of the
+/// queried type and class, owned by the queried name or by the end of its
+/// CNAME chain, from any section. The resolver hands back the whole response
+/// message, so the match on owner name and type is done here.
+fn answer_rdata(lookup: &Lookup) -> impl Iterator<Item = &RData> {
+    let query = lookup.query();
+    // Follow the CNAME chain (in answer order) to the name finally asked.
+    let target = lookup
+        .answers()
+        .iter()
+        .fold(query.name(), |name, r| match &r.data {
+            RData::CNAME(CNAME(cname)) if &r.name == name => cname,
+            _ => name,
+        });
+    lookup
+        .message()
+        .all_sections()
+        .filter(move |r| {
+            r.dns_class == query.query_class()
+                && r.record_type() == query.query_type()
+                && (&r.name == query.name() || &r.name == target)
+        })
+        .map(|r| &r.data)
+}
+
+/// A resolver that asks exactly one server at `addr`, no recursion on our side
+/// and (via `opts`) no caching. Queries go over UDP; TCP is there only for the
+/// one case UDP cannot serve — a truncated (TC) response, which a server sends
+/// when the TXT RRset does not fit a 512-byte datagram (several stale challenge
+/// values left behind is enough). The query is then repeated over TCP to the
+/// same server, so the full RRset is checked instead of the lookup failing and
+/// the wait burning its whole budget. A UDP error or timeout does NOT fall
+/// back to TCP.
+fn single_ns_resolver(addr: SocketAddr, opts: &ResolverOpts) -> Result<TokioResolver, NetError> {
+    let mut udp = ConnectionConfig::udp();
+    udp.port = addr.port();
+    let mut tcp = ConnectionConfig::tcp();
+    tcp.port = addr.port();
+    let ns = NameServerConfig::new(addr.ip(), true, vec![udp, tcp]);
+    build_resolver(ResolverConfig::from_parts(None, vec![], vec![ns]), opts)
+}
+
 /// One direct resolver per authoritative nameserver IP of the zone (no
 /// recursion, caching disabled). Empty if the NS can't be discovered, so the
 /// caller can fall back. Querying each server individually — rather than one
 /// resolver over the whole set — lets us insist every server serves the value.
 async fn authoritative_ns_resolvers(
-    meta: &TokioAsyncResolver,
+    meta: &TokioResolver,
     base_domain: &str,
     opts: &ResolverOpts,
-) -> Vec<TokioAsyncResolver> {
+) -> Result<Vec<TokioResolver>, NetError> {
     let mut out = Vec::new();
     let ns = match meta.lookup(format!("{base_domain}."), RecordType::NS).await {
         Ok(n) => n,
-        Err(_) => return out,
+        Err(_) => return Ok(out),
     };
     let mut ips: Vec<IpAddr> = Vec::new();
-    for rdata in ns.iter() {
+    for rdata in answer_rdata(&ns) {
         if let RData::NS(name) = rdata {
             if let Ok(addrs) = meta.lookup_ip(name.0.to_utf8()).await {
                 ips.extend(addrs.iter());
@@ -303,25 +386,19 @@ async fn authoritative_ns_resolvers(
     ips.sort();
     ips.dedup();
     for ip in ips {
-        let mut group = NameServerConfigGroup::new();
-        group.push(NameServerConfig::new(
-            SocketAddr::new(ip, 53),
-            Protocol::Udp,
-        ));
-        let cfg = ResolverConfig::from_parts(None, vec![], group);
-        out.push(TokioAsyncResolver::tokio(cfg, opts.clone()));
+        out.push(single_ns_resolver(SocketAddr::new(ip, 53), opts)?);
     }
-    out
+    Ok(out)
 }
 
 /// True if the fqdn's TXT RRset contains exactly `value`.
-async fn txt_contains(resolver: &TokioAsyncResolver, fqdn: &str, value: &str) -> bool {
+async fn txt_contains(resolver: &TokioResolver, fqdn: &str, value: &str) -> bool {
     let name = format!("{fqdn}.");
     match resolver.lookup(name, RecordType::TXT).await {
-        Ok(lookup) => lookup.iter().any(|rdata| {
+        Ok(lookup) => answer_rdata(&lookup).any(|rdata| {
             if let RData::TXT(txt) = rdata {
                 // A TXT record is one or more character-strings; concatenate.
-                let joined: Vec<u8> = txt.iter().flatten().copied().collect();
+                let joined: Vec<u8> = txt.txt_data.iter().flatten().copied().collect();
                 joined == value.as_bytes()
             } else {
                 false
@@ -579,4 +656,257 @@ pub async fn seal_legacy_credentials(state: &AppState) -> anyhow::Result<usize> 
         sealed_count += 1;
     }
     Ok(sealed_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use hickory_resolver::proto::op::{Message, OpCode, ResponseCode};
+    use hickory_resolver::proto::rr::rdata::{SOA, TXT};
+    use hickory_resolver::proto::rr::{Name, Record};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+
+    use super::*;
+
+    const FQDN: &str = "_acme-challenge.example.test";
+    const VALUE: &str = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0";
+
+    /// What the fake authoritative server saw and how it should answer.
+    #[derive(Default)]
+    struct FakeNs {
+        /// Serve the TXT RRset (true) or NXDOMAIN + SOA (false).
+        live: AtomicBool,
+        /// Answer over UDP with the TC flag and no records, as a server does
+        /// when the RRset does not fit the datagram. TCP still answers in full.
+        truncate_udp: AtomicBool,
+        /// Receive UDP queries but never answer them (a lost datagram).
+        drop_udp: AtomicBool,
+        /// Queries received over UDP.
+        queries: AtomicUsize,
+        /// Queries received over TCP.
+        tcp_queries: AtomicUsize,
+        /// Any query carried an EDNS OPT record.
+        saw_edns: AtomicBool,
+        /// Any query was not for `FQDN` TXT with a single question.
+        saw_other_question: AtomicBool,
+    }
+
+    impl FakeNs {
+        /// Note what the query looked like and build the full answer to it:
+        /// NXDOMAIN with a one-hour negative TTL while not `live`, otherwise
+        /// the TXT RRset — a stale value, then the wanted one split across two
+        /// character-strings.
+        fn answer(&self, wire: &[u8]) -> Message {
+            let request = Message::from_vec(wire).unwrap();
+            if request.edns.is_some() {
+                self.saw_edns.store(true, Ordering::SeqCst);
+            }
+            let query = request.queries[0].clone();
+            let name = query.name().clone();
+            if request.queries.len() != 1
+                || query.query_type() != RecordType::TXT
+                || name != Name::from_ascii(format!("{FQDN}.")).unwrap()
+            {
+                self.saw_other_question.store(true, Ordering::SeqCst);
+            }
+
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.metadata.authoritative = true;
+            response.add_query(query);
+            if self.live.load(Ordering::SeqCst) {
+                let (head, tail) = VALUE.split_at(10);
+                response.add_answer(Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::TXT(TXT::try_new(["stale-value".as_bytes()].into_iter()).unwrap()),
+                ));
+                response.add_answer(Record::from_rdata(
+                    name,
+                    60,
+                    RData::TXT(
+                        TXT::try_new([head.as_bytes(), tail.as_bytes()].into_iter()).unwrap(),
+                    ),
+                ));
+            } else {
+                let zone = Name::from_ascii("example.test.").unwrap();
+                response.metadata.response_code = ResponseCode::NXDomain;
+                response.add_authority(Record::from_rdata(
+                    zone,
+                    3600,
+                    RData::SOA(SOA::new(
+                        Name::from_ascii("ns1.example.test.").unwrap(),
+                        Name::from_ascii("hostmaster.example.test.").unwrap(),
+                        1,
+                        7200,
+                        3600,
+                        1_209_600,
+                        3600,
+                    )),
+                ));
+            }
+            response
+        }
+    }
+
+    /// A fake "authoritative nameserver" on loopback, listening on the same
+    /// port over UDP and TCP like a real one. While not `live` it answers
+    /// NXDOMAIN with a one-hour negative TTL — exactly the answer a caching
+    /// resolver would pin; once `live` it serves the TXT RRset.
+    async fn spawn_fake_ns(state: Arc<FakeNs>) -> SocketAddr {
+        // An ephemeral TCP port whose UDP twin is free too.
+        let (listener, socket) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(socket) = UdpSocket::bind(listener.local_addr().unwrap()).await {
+                break (listener, socket);
+            }
+        };
+        let addr = socket.local_addr().unwrap();
+
+        let udp_state = state.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            loop {
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                udp_state.queries.fetch_add(1, Ordering::SeqCst);
+                let mut response = udp_state.answer(&buf[..n]);
+                if udp_state.drop_udp.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if udp_state.truncate_udp.load(Ordering::SeqCst) {
+                    response.metadata.truncation = true;
+                    response.answers.clear();
+                }
+                socket
+                    .send_to(&response.to_vec().unwrap(), peer)
+                    .await
+                    .unwrap();
+            }
+        });
+
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let state = state.clone();
+                tokio::spawn(async move {
+                    // DNS over TCP: each message is prefixed by its length.
+                    // The client closing the connection ends the loop.
+                    while let Ok(len) = stream.read_u16().await {
+                        let mut wire = vec![0u8; usize::from(len)];
+                        stream.read_exact(&mut wire).await.unwrap();
+                        state.tcp_queries.fetch_add(1, Ordering::SeqCst);
+                        let response = state.answer(&wire).to_vec().unwrap();
+                        stream
+                            .write_u16(u16::try_from(response.len()).unwrap())
+                            .await
+                            .unwrap();
+                        stream.write_all(&response).await.unwrap();
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// The propagation wait re-asks the same resolver until the record shows
+    /// up, so a "no such name" answer must never be remembered — however long
+    /// its negative TTL — and every poll must reach the server.
+    #[tokio::test]
+    async fn txt_check_sees_a_record_published_after_a_negative_answer() {
+        let state = Arc::new(FakeNs::default());
+        let addr = spawn_fake_ns(state.clone()).await;
+        let resolver = single_ns_resolver(addr, &resolver_opts()).unwrap();
+
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+        assert_eq!(state.queries.load(Ordering::SeqCst), 2);
+
+        state.live.store(true, Ordering::SeqCst);
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        // Still asked the server, not a cache, once the record is live.
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        assert_eq!(state.queries.load(Ordering::SeqCst), 4);
+
+        // And a record that is withdrawn again is noticed just the same.
+        state.live.store(false, Ordering::SeqCst);
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+        assert_eq!(state.queries.load(Ordering::SeqCst), 5);
+
+        // Complete UDP answers — negative ones included — never go to TCP.
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
+        assert!(!state.saw_edns.load(Ordering::SeqCst));
+        assert!(!state.saw_other_question.load(Ordering::SeqCst));
+    }
+
+    /// Only the exact value counts: a different value in the same RRset, or a
+    /// prefix of the right one, is not a published challenge.
+    #[tokio::test]
+    async fn txt_check_requires_the_exact_value() {
+        let state = Arc::new(FakeNs::default());
+        state.live.store(true, Ordering::SeqCst);
+        let addr = spawn_fake_ns(state.clone()).await;
+        let resolver = single_ns_resolver(addr, &resolver_opts()).unwrap();
+
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        assert!(txt_contains(&resolver, FQDN, "stale-value").await);
+        assert!(!txt_contains(&resolver, FQDN, &VALUE[..10]).await);
+        assert!(!txt_contains(&resolver, FQDN, "another-value").await);
+    }
+
+    /// A TXT RRset too big for a UDP datagram comes back truncated (TC, no
+    /// records). The check must repeat the query over TCP to the same server
+    /// and judge the full RRset — not treat it as "not published yet" and wait
+    /// out the whole propagation budget.
+    #[tokio::test]
+    async fn txt_check_retries_a_truncated_udp_answer_over_tcp() {
+        let state = Arc::new(FakeNs::default());
+        state.live.store(true, Ordering::SeqCst);
+        state.truncate_udp.store(true, Ordering::SeqCst);
+        let addr = spawn_fake_ns(state.clone()).await;
+        let resolver = single_ns_resolver(addr, &resolver_opts()).unwrap();
+
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        // UDP was asked first and exactly once, then TCP exactly once.
+        assert_eq!(state.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 1);
+
+        // The value still has to be the exact one, and a record that is not
+        // there over TCP either is still "not published".
+        assert!(!txt_contains(&resolver, FQDN, "another-value").await);
+        state.live.store(false, Ordering::SeqCst);
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+
+        // Every poll starts over UDP again — nothing is remembered.
+        assert_eq!(state.queries.load(Ordering::SeqCst), 3);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 3);
+
+        assert!(!state.saw_edns.load(Ordering::SeqCst));
+        assert!(!state.saw_other_question.load(Ordering::SeqCst));
+    }
+
+    /// TCP is for truncated answers only. A UDP query that gets no answer at
+    /// all is a failed poll, retried over UDP — the TXT is still there over
+    /// TCP here, and must not be picked up that way.
+    #[tokio::test]
+    async fn txt_check_does_not_use_tcp_when_udp_times_out() {
+        let state = Arc::new(FakeNs::default());
+        state.live.store(true, Ordering::SeqCst);
+        state.drop_udp.store(true, Ordering::SeqCst);
+        let addr = spawn_fake_ns(state.clone()).await;
+        // Same options as production, only a shorter per-query timeout so the
+        // test does not sit through the real 5 s twice.
+        let mut opts = resolver_opts();
+        opts.timeout = Duration::from_millis(300);
+        let resolver = single_ns_resolver(addr, &opts).unwrap();
+
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+        assert!(state.queries.load(Ordering::SeqCst) >= 1);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
+
+        // The server answering again is picked up on the next poll, over UDP.
+        state.drop_udp.store(false, Ordering::SeqCst);
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
+    }
 }
