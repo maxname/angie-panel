@@ -25,7 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-toml = "0.8"
+toml = "1.1"
 
 # No [profile.release] here on purpose: Cargo only honours profiles at the
 # workspace root, so the panel's lto/strip settings cover this crate too.
