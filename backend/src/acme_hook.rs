@@ -344,12 +344,20 @@ fn answer_rdata(lookup: &Lookup) -> impl Iterator<Item = &RData> {
         .map(|r| &r.data)
 }
 
-/// A resolver that asks exactly one server at `addr`, over UDP only, no
-/// recursion on our side and (via `opts`) no caching.
+/// A resolver that asks exactly one server at `addr`, no recursion on our side
+/// and (via `opts`) no caching. Queries go over UDP; TCP is there only for the
+/// one case UDP cannot serve — a truncated (TC) response, which a server sends
+/// when the TXT RRset does not fit a 512-byte datagram (several stale challenge
+/// values left behind is enough). The query is then repeated over TCP to the
+/// same server, so the full RRset is checked instead of the lookup failing and
+/// the wait burning its whole budget. A UDP error or timeout does NOT fall
+/// back to TCP.
 fn single_ns_resolver(addr: SocketAddr, opts: &ResolverOpts) -> Result<TokioResolver, NetError> {
     let mut udp = ConnectionConfig::udp();
     udp.port = addr.port();
-    let ns = NameServerConfig::new(addr.ip(), true, vec![udp]);
+    let mut tcp = ConnectionConfig::tcp();
+    tcp.port = addr.port();
+    let ns = NameServerConfig::new(addr.ip(), true, vec![udp, tcp]);
     build_resolver(ResolverConfig::from_parts(None, vec![], vec![ns]), opts)
 }
 
@@ -657,7 +665,8 @@ mod tests {
     use hickory_resolver::proto::op::{Message, OpCode, ResponseCode};
     use hickory_resolver::proto::rr::rdata::{SOA, TXT};
     use hickory_resolver::proto::rr::{Name, Record};
-    use tokio::net::UdpSocket;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
 
     use super::*;
 
@@ -669,77 +678,132 @@ mod tests {
     struct FakeNs {
         /// Serve the TXT RRset (true) or NXDOMAIN + SOA (false).
         live: AtomicBool,
+        /// Answer over UDP with the TC flag and no records, as a server does
+        /// when the RRset does not fit the datagram. TCP still answers in full.
+        truncate_udp: AtomicBool,
+        /// Receive UDP queries but never answer them (a lost datagram).
+        drop_udp: AtomicBool,
+        /// Queries received over UDP.
         queries: AtomicUsize,
+        /// Queries received over TCP.
+        tcp_queries: AtomicUsize,
         /// Any query carried an EDNS OPT record.
         saw_edns: AtomicBool,
         /// Any query was not for `FQDN` TXT with a single question.
         saw_other_question: AtomicBool,
     }
 
-    /// A one-socket UDP "authoritative nameserver" on loopback. While not
-    /// `live` it answers NXDOMAIN with a one-hour negative TTL — exactly the
-    /// answer a caching resolver would pin; once `live` it serves the TXT
-    /// RRset: a stale value, then the wanted one split across two
-    /// character-strings.
+    impl FakeNs {
+        /// Note what the query looked like and build the full answer to it:
+        /// NXDOMAIN with a one-hour negative TTL while not `live`, otherwise
+        /// the TXT RRset — a stale value, then the wanted one split across two
+        /// character-strings.
+        fn answer(&self, wire: &[u8]) -> Message {
+            let request = Message::from_vec(wire).unwrap();
+            if request.edns.is_some() {
+                self.saw_edns.store(true, Ordering::SeqCst);
+            }
+            let query = request.queries[0].clone();
+            let name = query.name().clone();
+            if request.queries.len() != 1
+                || query.query_type() != RecordType::TXT
+                || name != Name::from_ascii(format!("{FQDN}.")).unwrap()
+            {
+                self.saw_other_question.store(true, Ordering::SeqCst);
+            }
+
+            let mut response = Message::response(request.metadata.id, OpCode::Query);
+            response.metadata.authoritative = true;
+            response.add_query(query);
+            if self.live.load(Ordering::SeqCst) {
+                let (head, tail) = VALUE.split_at(10);
+                response.add_answer(Record::from_rdata(
+                    name.clone(),
+                    60,
+                    RData::TXT(TXT::try_new(["stale-value".as_bytes()].into_iter()).unwrap()),
+                ));
+                response.add_answer(Record::from_rdata(
+                    name,
+                    60,
+                    RData::TXT(
+                        TXT::try_new([head.as_bytes(), tail.as_bytes()].into_iter()).unwrap(),
+                    ),
+                ));
+            } else {
+                let zone = Name::from_ascii("example.test.").unwrap();
+                response.metadata.response_code = ResponseCode::NXDomain;
+                response.add_authority(Record::from_rdata(
+                    zone,
+                    3600,
+                    RData::SOA(SOA::new(
+                        Name::from_ascii("ns1.example.test.").unwrap(),
+                        Name::from_ascii("hostmaster.example.test.").unwrap(),
+                        1,
+                        7200,
+                        3600,
+                        1_209_600,
+                        3600,
+                    )),
+                ));
+            }
+            response
+        }
+    }
+
+    /// A fake "authoritative nameserver" on loopback, listening on the same
+    /// port over UDP and TCP like a real one. While not `live` it answers
+    /// NXDOMAIN with a one-hour negative TTL — exactly the answer a caching
+    /// resolver would pin; once `live` it serves the TXT RRset.
     async fn spawn_fake_ns(state: Arc<FakeNs>) -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // An ephemeral TCP port whose UDP twin is free too.
+        let (listener, socket) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(socket) = UdpSocket::bind(listener.local_addr().unwrap()).await {
+                break (listener, socket);
+            }
+        };
         let addr = socket.local_addr().unwrap();
+
+        let udp_state = state.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1500];
             loop {
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
-                let request = Message::from_vec(&buf[..n]).unwrap();
-                state.queries.fetch_add(1, Ordering::SeqCst);
-                if request.edns.is_some() {
-                    state.saw_edns.store(true, Ordering::SeqCst);
+                udp_state.queries.fetch_add(1, Ordering::SeqCst);
+                let mut response = udp_state.answer(&buf[..n]);
+                if udp_state.drop_udp.load(Ordering::SeqCst) {
+                    continue;
                 }
-                let query = request.queries[0].clone();
-                let name = query.name().clone();
-                if request.queries.len() != 1
-                    || query.query_type() != RecordType::TXT
-                    || name != Name::from_ascii(format!("{FQDN}.")).unwrap()
-                {
-                    state.saw_other_question.store(true, Ordering::SeqCst);
-                }
-
-                let mut response = Message::response(request.metadata.id, OpCode::Query);
-                response.metadata.authoritative = true;
-                response.add_query(query);
-                if state.live.load(Ordering::SeqCst) {
-                    let (head, tail) = VALUE.split_at(10);
-                    response.add_answer(Record::from_rdata(
-                        name.clone(),
-                        60,
-                        RData::TXT(TXT::try_new(["stale-value".as_bytes()].into_iter()).unwrap()),
-                    ));
-                    response.add_answer(Record::from_rdata(
-                        name,
-                        60,
-                        RData::TXT(
-                            TXT::try_new([head.as_bytes(), tail.as_bytes()].into_iter()).unwrap(),
-                        ),
-                    ));
-                } else {
-                    let zone = Name::from_ascii("example.test.").unwrap();
-                    response.metadata.response_code = ResponseCode::NXDomain;
-                    response.add_authority(Record::from_rdata(
-                        zone.clone(),
-                        3600,
-                        RData::SOA(SOA::new(
-                            Name::from_ascii("ns1.example.test.").unwrap(),
-                            Name::from_ascii("hostmaster.example.test.").unwrap(),
-                            1,
-                            7200,
-                            3600,
-                            1_209_600,
-                            3600,
-                        )),
-                    ));
+                if udp_state.truncate_udp.load(Ordering::SeqCst) {
+                    response.metadata.truncation = true;
+                    response.answers.clear();
                 }
                 socket
                     .send_to(&response.to_vec().unwrap(), peer)
                     .await
                     .unwrap();
+            }
+        });
+
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let state = state.clone();
+                tokio::spawn(async move {
+                    // DNS over TCP: each message is prefixed by its length.
+                    // The client closing the connection ends the loop.
+                    while let Ok(len) = stream.read_u16().await {
+                        let mut wire = vec![0u8; usize::from(len)];
+                        stream.read_exact(&mut wire).await.unwrap();
+                        state.tcp_queries.fetch_add(1, Ordering::SeqCst);
+                        let response = state.answer(&wire).to_vec().unwrap();
+                        stream
+                            .write_u16(u16::try_from(response.len()).unwrap())
+                            .await
+                            .unwrap();
+                        stream.write_all(&response).await.unwrap();
+                    }
+                });
             }
         });
         addr
@@ -769,6 +833,8 @@ mod tests {
         assert!(!txt_contains(&resolver, FQDN, VALUE).await);
         assert_eq!(state.queries.load(Ordering::SeqCst), 5);
 
+        // Complete UDP answers — negative ones included — never go to TCP.
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
         assert!(!state.saw_edns.load(Ordering::SeqCst));
         assert!(!state.saw_other_question.load(Ordering::SeqCst));
     }
@@ -786,5 +852,61 @@ mod tests {
         assert!(txt_contains(&resolver, FQDN, "stale-value").await);
         assert!(!txt_contains(&resolver, FQDN, &VALUE[..10]).await);
         assert!(!txt_contains(&resolver, FQDN, "another-value").await);
+    }
+
+    /// A TXT RRset too big for a UDP datagram comes back truncated (TC, no
+    /// records). The check must repeat the query over TCP to the same server
+    /// and judge the full RRset — not treat it as "not published yet" and wait
+    /// out the whole propagation budget.
+    #[tokio::test]
+    async fn txt_check_retries_a_truncated_udp_answer_over_tcp() {
+        let state = Arc::new(FakeNs::default());
+        state.live.store(true, Ordering::SeqCst);
+        state.truncate_udp.store(true, Ordering::SeqCst);
+        let addr = spawn_fake_ns(state.clone()).await;
+        let resolver = single_ns_resolver(addr, &resolver_opts()).unwrap();
+
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        // UDP was asked first and exactly once, then TCP exactly once.
+        assert_eq!(state.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 1);
+
+        // The value still has to be the exact one, and a record that is not
+        // there over TCP either is still "not published".
+        assert!(!txt_contains(&resolver, FQDN, "another-value").await);
+        state.live.store(false, Ordering::SeqCst);
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+
+        // Every poll starts over UDP again — nothing is remembered.
+        assert_eq!(state.queries.load(Ordering::SeqCst), 3);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 3);
+
+        assert!(!state.saw_edns.load(Ordering::SeqCst));
+        assert!(!state.saw_other_question.load(Ordering::SeqCst));
+    }
+
+    /// TCP is for truncated answers only. A UDP query that gets no answer at
+    /// all is a failed poll, retried over UDP — the TXT is still there over
+    /// TCP here, and must not be picked up that way.
+    #[tokio::test]
+    async fn txt_check_does_not_use_tcp_when_udp_times_out() {
+        let state = Arc::new(FakeNs::default());
+        state.live.store(true, Ordering::SeqCst);
+        state.drop_udp.store(true, Ordering::SeqCst);
+        let addr = spawn_fake_ns(state.clone()).await;
+        // Same options as production, only a shorter per-query timeout so the
+        // test does not sit through the real 5 s twice.
+        let mut opts = resolver_opts();
+        opts.timeout = Duration::from_millis(300);
+        let resolver = single_ns_resolver(addr, &opts).unwrap();
+
+        assert!(!txt_contains(&resolver, FQDN, VALUE).await);
+        assert!(state.queries.load(Ordering::SeqCst) >= 1);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
+
+        // The server answering again is picked up on the next poll, over UDP.
+        state.drop_udp.store(false, Ordering::SeqCst);
+        assert!(txt_contains(&resolver, FQDN, VALUE).await);
+        assert_eq!(state.tcp_queries.load(Ordering::SeqCst), 0);
     }
 }
