@@ -27,7 +27,7 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # pnpm version is read from the "packageManager" field of frontend/package.json.
       # If that field is ever removed, add `version:` here explicitly.
@@ -67,7 +67,7 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # rust-embed expects ../frontend/dist to exist at compile time.
       - uses: actions/download-artifact@v8
@@ -116,7 +116,7 @@ jobs:
     name: apctl builds off Linux
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # Version comes from rust-toolchain.toml; the target is this job's own.
       - name: Install Rust
@@ -147,7 +147,7 @@ jobs:
     name: ShellCheck (packaging + e2e)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
@@ -172,7 +172,7 @@ jobs:
     name: install.sh (release version stamp)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Stamped install.sh reaches the download, unstamped refuses
         run: ./packaging/test-install-version.sh
@@ -181,7 +181,7 @@ jobs:
     name: ACME e2e (real Angie + pebble)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       # ubuntu-latest ships Docker + the compose plugin. This proves the
       # config structure the generator emits actually issues + serves a real
