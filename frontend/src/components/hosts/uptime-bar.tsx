@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { Tooltip as TooltipPrimitive } from 'radix-ui'
 import * as React from 'react'
 import { useTranslation } from 'react-i18next'
@@ -134,7 +135,7 @@ function BeatDetail({
   t,
 }: {
   beat: HealthBeat
-  t: (key: string, options?: Record<string, unknown>) => string
+  t: TFunction
 }) {
   const when = new Date(beat.ts * 1000).toLocaleTimeString(undefined, {
     hour: '2-digit',

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { TFunction } from 'i18next'
 import { Loader2, MoreHorizontal, Plus, Zap } from 'lucide-react'
 import { useMemo, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -271,7 +272,7 @@ function EnableContextBanner({ highlight }: { highlight: boolean }) {
   )
 }
 
-function protocolLabel(stream: Stream, t: (key: string) => string): string {
+function protocolLabel(stream: Stream, t: TFunction): string {
   if (stream.tcp && stream.udp) {
     return t('streams.protocol.both')
   }
