@@ -3,7 +3,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::extract::{ConnectInfo, FromRequestParts, Json, State};
 use axum::http::request::Parts;
@@ -86,17 +87,32 @@ pub async fn hash_password(state: &AppState, password: String) -> ApiResult<Stri
         .acquire()
         .await
         .map_err(ApiError::internal)?;
-    let mut salt_bytes = [0u8; 16];
-    getrandom::fill(&mut salt_bytes).map_err(ApiError::internal)?;
-    let salt = SaltString::encode_b64(&salt_bytes).map_err(ApiError::internal)?;
-    tokio::task::spawn_blocking(move || {
-        argon2()
-            .hash_password(password.as_bytes(), &salt)
-            .map(|h| h.to_string())
-    })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::internal)
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(ApiError::internal)?;
+    tokio::task::spawn_blocking(move || hash_with_salt(&password, &salt))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)
+}
+
+/// Hash `password` into a PHC string (`$argon2id$v=19$m=19456,t=2,p=1$…`).
+/// CPU- and memory-heavy: call from a blocking thread.
+fn hash_with_salt(password: &str, salt: &[u8]) -> argon2::password_hash::Result<String> {
+    argon2()
+        .hash_password_with_salt(password.as_bytes(), salt)
+        .map(|h| h.to_string())
+}
+
+/// Check `password` against a stored PHC string. The cost parameters come from
+/// the hash itself, so hashes written by older releases keep verifying.
+/// Anything that does not parse is simply "no match".
+fn verify_hash(password: &str, hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    argon2()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 pub async fn verify_password(state: &AppState, password: String, hash: String) -> ApiResult<bool> {
@@ -105,16 +121,9 @@ pub async fn verify_password(state: &AppState, password: String, hash: String) -
         .acquire()
         .await
         .map_err(ApiError::internal)?;
-    tokio::task::spawn_blocking(move || {
-        let Ok(parsed) = PasswordHash::new(&hash) else {
-            return false;
-        };
-        argon2()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok()
-    })
-    .await
-    .map_err(ApiError::internal)
+    tokio::task::spawn_blocking(move || verify_hash(&password, &hash))
+        .await
+        .map_err(ApiError::internal)
 }
 
 /// A syntactically valid hash of a random value, used to equalize timing
@@ -662,4 +671,74 @@ pub async fn logout(
 
 pub async fn me(user: AuthUser) -> Json<Value> {
     Json(json!({ "email": user.email, "role": user.role }))
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    /// A hash written by argon2 0.5.3 (the release that shipped before the
+    /// 0.6 / `phc` API migration) with this module's parameters and a random
+    /// 16-byte salt. It stands in for every `users.password_hash` row already
+    /// on disk: if this stops verifying, existing operators are locked out.
+    /// Do not regenerate it with the current crate version.
+    const ARGON2_0_5_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$moSPVcqm/TDOYP03QW38SQ$\
+                                   q5YuZKIq697zDe8yu1eeLvCbUsJqagxLguSlOZ77H6o";
+    const ARGON2_0_5_PASSWORD: &str = "correct horse battery staple";
+
+    #[test]
+    fn hash_from_argon2_0_5_still_verifies() {
+        assert!(verify_hash(ARGON2_0_5_PASSWORD, ARGON2_0_5_HASH));
+    }
+
+    #[test]
+    fn hash_from_argon2_0_5_rejects_wrong_password() {
+        assert!(!verify_hash("correct horse battery stapl", ARGON2_0_5_HASH));
+        assert!(!verify_hash("", ARGON2_0_5_HASH));
+    }
+
+    /// Same password + same salt must reproduce the 0.5 output byte for byte:
+    /// the new code derives the same key and writes the same PHC encoding.
+    #[test]
+    fn new_code_reproduces_the_argon2_0_5_hash() {
+        let parsed = PasswordHash::new(ARGON2_0_5_HASH).unwrap();
+        let salt = parsed.salt.as_ref().unwrap();
+        let rehashed = hash_with_salt(ARGON2_0_5_PASSWORD, salt.as_ref()).unwrap();
+        assert_eq!(rehashed, ARGON2_0_5_HASH);
+    }
+
+    #[test]
+    fn new_hash_round_trips() {
+        let hash = hash_with_salt("s3cret-passw0rd", &[7u8; 16]).unwrap();
+        assert!(verify_hash("s3cret-passw0rd", &hash));
+        assert!(!verify_hash("s3cret-passw0rD", &hash));
+    }
+
+    /// The cost parameters are part of the stored hash; pin them so a
+    /// dependency bump cannot quietly weaken new hashes.
+    #[test]
+    fn new_hash_keeps_the_cost_parameters() {
+        let hash = hash_with_salt("s3cret-passw0rd", &[7u8; 16]).unwrap();
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "unexpected parameters: {hash}"
+        );
+        let parsed = PasswordHash::new(&hash).unwrap();
+        assert_eq!(parsed.salt.as_ref().unwrap().as_ref().len(), 16);
+        assert_eq!(parsed.hash.as_ref().unwrap().as_ref().len(), 32);
+    }
+
+    #[test]
+    fn garbage_hash_never_verifies() {
+        assert!(!verify_hash("x", ""));
+        assert!(!verify_hash("x", "not-a-hash"));
+        assert!(!verify_hash("x", "$argon2id$v=19$m=19456,t=2,p=1$"));
+    }
+
+    /// The timing-equalizing dummy must stay parseable, or the "unknown user"
+    /// path would return early and leak which emails exist.
+    #[test]
+    fn dummy_hash_parses() {
+        assert!(PasswordHash::new(&dummy_hash()).is_ok());
+    }
 }
