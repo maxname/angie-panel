@@ -50,16 +50,23 @@ fn token_json(r: &TokenRow) -> Value {
     })
 }
 
-const SELECT_COLUMNS: &str = "t.id, t.name, t.prefix, u.email, t.is_local, t.created_at, \
-                              t.last_used_at, t.expires_at";
+// A macro so the query stays a `concat!`-ed `&'static str` (see repo.rs).
+macro_rules! select_columns {
+    () => {
+        "t.id, t.name, t.prefix, u.email, t.is_local, t.created_at, \
+         t.last_used_at, t.expires_at"
+    };
+}
 
 /// GET /api/tokens — your own tokens; admins see every token on the box.
 pub async fn list(user: AuthUser, State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    let sql = format!(
-        "SELECT {SELECT_COLUMNS} FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id \
+    let sql = concat!(
+        "SELECT ",
+        select_columns!(),
+        " FROM api_tokens t LEFT JOIN users u ON u.id = t.user_id \
          WHERE ?1 = 1 OR t.user_id = ?2 ORDER BY t.created_at DESC"
     );
-    let rows: Vec<TokenRow> = sqlx::query_as(&sql)
+    let rows: Vec<TokenRow> = sqlx::query_as(sql)
         .bind(i32::from(user.is_admin()))
         .bind(user.user_id)
         .fetch_all(&state.db)
