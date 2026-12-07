@@ -513,7 +513,7 @@ jobs:
           gpg --armor --export "$keyid" > dist/angie-panel-signing-key.asc
           ls -l dist
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
           tag_name: ${{ env.RELEASE_TAG }}
