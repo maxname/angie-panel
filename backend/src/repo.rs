@@ -222,18 +222,28 @@ fn error_pages_from_json(raw: Option<&str>) -> anyhow::Result<ErrorPages> {
     }
 }
 
-const HOST_COLUMNS: &str = "id, domains, forward_scheme, forward_host, forward_port, \
-     websockets_upgrade, block_exploits, cache_assets, http2, http3, force_ssl, hsts, \
-     hsts_subdomains, trust_forwarded_proto, certificate_id, access_list_id, locations, \
-     advanced_snippet, rate_limit, upstream, upstream_pool_id, mtls, forward_auth, \
-     custom_headers, maintenance, gzip, error_pages, proxy_tuning, health_checks, enabled, \
-     created_at, updated_at";
+// The column lists are macros, not `const`s, so each SELECT below can be put
+// together with `concat!` into a `&'static str`. sqlx 0.9 takes only static SQL
+// without an explicit `AssertSqlSafe` audit marker; keeping every statement a
+// compile-time literal means there is nothing to audit.
+macro_rules! host_columns {
+    () => {
+        "id, domains, forward_scheme, forward_host, forward_port, \
+         websockets_upgrade, block_exploits, cache_assets, http2, http3, force_ssl, hsts, \
+         hsts_subdomains, trust_forwarded_proto, certificate_id, access_list_id, locations, \
+         advanced_snippet, rate_limit, upstream, upstream_pool_id, mtls, forward_auth, \
+         custom_headers, maintenance, gzip, error_pages, proxy_tuning, health_checks, enabled, \
+         created_at, updated_at"
+    };
+}
 
 // -------------------------------------------------------------- host CRUD
 
 pub async fn list_hosts(db: &SqlitePool) -> anyhow::Result<Vec<ProxyHost>> {
-    let rows: Vec<HostRow> = sqlx::query_as(&format!(
-        "SELECT {HOST_COLUMNS} FROM proxy_hosts ORDER BY id"
+    let rows: Vec<HostRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        host_columns!(),
+        " FROM proxy_hosts ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -241,8 +251,10 @@ pub async fn list_hosts(db: &SqlitePool) -> anyhow::Result<Vec<ProxyHost>> {
 }
 
 pub async fn get_host(db: &SqlitePool, id: i64) -> anyhow::Result<Option<ProxyHost>> {
-    let row: Option<HostRow> = sqlx::query_as(&format!(
-        "SELECT {HOST_COLUMNS} FROM proxy_hosts WHERE id = ?"
+    let row: Option<HostRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        host_columns!(),
+        " FROM proxy_hosts WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -450,13 +462,19 @@ impl RedirectRow {
     }
 }
 
-const REDIRECT_COLUMNS: &str = "id, domains, forward_scheme, forward_domain, forward_http_code, \
-     preserve_path, certificate_id, force_ssl, hsts, hsts_subdomains, http2, block_exploits, \
-     advanced_snippet, enabled, created_at, updated_at";
+macro_rules! redirect_columns {
+    () => {
+        "id, domains, forward_scheme, forward_domain, forward_http_code, \
+         preserve_path, certificate_id, force_ssl, hsts, hsts_subdomains, http2, block_exploits, \
+         advanced_snippet, enabled, created_at, updated_at"
+    };
+}
 
 pub async fn list_redirects(db: &SqlitePool) -> anyhow::Result<Vec<RedirectHost>> {
-    let rows: Vec<RedirectRow> = sqlx::query_as(&format!(
-        "SELECT {REDIRECT_COLUMNS} FROM redirect_hosts ORDER BY id"
+    let rows: Vec<RedirectRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        redirect_columns!(),
+        " FROM redirect_hosts ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -464,8 +482,10 @@ pub async fn list_redirects(db: &SqlitePool) -> anyhow::Result<Vec<RedirectHost>
 }
 
 pub async fn get_redirect(db: &SqlitePool, id: i64) -> anyhow::Result<Option<RedirectHost>> {
-    let row: Option<RedirectRow> = sqlx::query_as(&format!(
-        "SELECT {REDIRECT_COLUMNS} FROM redirect_hosts WHERE id = ?"
+    let row: Option<RedirectRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        redirect_columns!(),
+        " FROM redirect_hosts WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -583,12 +603,18 @@ impl DeadRow {
     }
 }
 
-const DEAD_COLUMNS: &str = "id, domains, certificate_id, force_ssl, hsts, hsts_subdomains, http2, \
-     advanced_snippet, enabled, created_at, updated_at";
+macro_rules! dead_columns {
+    () => {
+        "id, domains, certificate_id, force_ssl, hsts, hsts_subdomains, http2, \
+         advanced_snippet, enabled, created_at, updated_at"
+    };
+}
 
 pub async fn list_dead(db: &SqlitePool) -> anyhow::Result<Vec<DeadHost>> {
-    let rows: Vec<DeadRow> = sqlx::query_as(&format!(
-        "SELECT {DEAD_COLUMNS} FROM dead_hosts ORDER BY id"
+    let rows: Vec<DeadRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        dead_columns!(),
+        " FROM dead_hosts ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -596,8 +622,10 @@ pub async fn list_dead(db: &SqlitePool) -> anyhow::Result<Vec<DeadHost>> {
 }
 
 pub async fn get_dead(db: &SqlitePool, id: i64) -> anyhow::Result<Option<DeadHost>> {
-    let row: Option<DeadRow> = sqlx::query_as(&format!(
-        "SELECT {DEAD_COLUMNS} FROM dead_hosts WHERE id = ?"
+    let row: Option<DeadRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        dead_columns!(),
+        " FROM dead_hosts WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -702,20 +730,29 @@ impl From<StreamRow> for Stream {
     }
 }
 
-const STREAM_COLUMNS: &str = "id, incoming_port, forward_host, forward_port, tcp, udp, tls, \
-     certificate_id, enabled, created_at, updated_at";
+macro_rules! stream_columns {
+    () => {
+        "id, incoming_port, forward_host, forward_port, tcp, udp, tls, \
+         certificate_id, enabled, created_at, updated_at"
+    };
+}
 
 pub async fn list_streams(db: &SqlitePool) -> anyhow::Result<Vec<Stream>> {
-    let rows: Vec<StreamRow> =
-        sqlx::query_as(&format!("SELECT {STREAM_COLUMNS} FROM streams ORDER BY id"))
-            .fetch_all(db)
-            .await?;
+    let rows: Vec<StreamRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        stream_columns!(),
+        " FROM streams ORDER BY id"
+    ))
+    .fetch_all(db)
+    .await?;
     Ok(rows.into_iter().map(Stream::from).collect())
 }
 
 pub async fn get_stream(db: &SqlitePool, id: i64) -> anyhow::Result<Option<Stream>> {
-    let row: Option<StreamRow> = sqlx::query_as(&format!(
-        "SELECT {STREAM_COLUMNS} FROM streams WHERE id = ?"
+    let row: Option<StreamRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        stream_columns!(),
+        " FROM streams WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -820,12 +857,18 @@ impl TryFrom<SniRouterRow> for SniRouter {
     }
 }
 
-const SNI_ROUTER_COLUMNS: &str = "id, name, incoming_port, routes, default_host, default_port, \
-     enabled, created_at, updated_at";
+macro_rules! sni_router_columns {
+    () => {
+        "id, name, incoming_port, routes, default_host, default_port, \
+         enabled, created_at, updated_at"
+    };
+}
 
 pub async fn list_sni_routers(db: &SqlitePool) -> anyhow::Result<Vec<SniRouter>> {
-    let rows: Vec<SniRouterRow> = sqlx::query_as(&format!(
-        "SELECT {SNI_ROUTER_COLUMNS} FROM sni_routers ORDER BY id"
+    let rows: Vec<SniRouterRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        sni_router_columns!(),
+        " FROM sni_routers ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -833,8 +876,10 @@ pub async fn list_sni_routers(db: &SqlitePool) -> anyhow::Result<Vec<SniRouter>>
 }
 
 pub async fn get_sni_router(db: &SqlitePool, id: i64) -> anyhow::Result<Option<SniRouter>> {
-    let row: Option<SniRouterRow> = sqlx::query_as(&format!(
-        "SELECT {SNI_ROUTER_COLUMNS} FROM sni_routers WHERE id = ?"
+    let row: Option<SniRouterRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        sni_router_columns!(),
+        " FROM sni_routers WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -1004,12 +1049,17 @@ impl CertRow {
     }
 }
 
-const CERT_COLUMNS: &str =
-    "id, name, domains, challenge, key_type, email, staging, dns_provider, ca, created_at";
+macro_rules! cert_columns {
+    () => {
+        "id, name, domains, challenge, key_type, email, staging, dns_provider, ca, created_at"
+    };
+}
 
 pub async fn list_certs(db: &SqlitePool) -> anyhow::Result<Vec<Certificate>> {
-    let rows: Vec<CertRow> = sqlx::query_as(&format!(
-        "SELECT {CERT_COLUMNS} FROM certificates ORDER BY id"
+    let rows: Vec<CertRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        cert_columns!(),
+        " FROM certificates ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -1017,8 +1067,10 @@ pub async fn list_certs(db: &SqlitePool) -> anyhow::Result<Vec<Certificate>> {
 }
 
 pub async fn get_cert(db: &SqlitePool, id: i64) -> anyhow::Result<Option<Certificate>> {
-    let row: Option<CertRow> = sqlx::query_as(&format!(
-        "SELECT {CERT_COLUMNS} FROM certificates WHERE id = ?"
+    let row: Option<CertRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        cert_columns!(),
+        " FROM certificates WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -1227,24 +1279,24 @@ pub async fn import_replace(
 
     // Clear children (which reference certs/access lists/upstream pools) before
     // parents, so a full replace works whether or not FK enforcement is on.
-    for table in [
-        "proxy_hosts",
-        "upstream_pools",
-        "templates",
-        "redirect_hosts",
-        "dead_hosts",
-        "streams",
-        "sni_routers",
-        "dns_credentials",
-        "bans",
-        "access_list_users",
-        "access_list_clients",
-        "access_lists",
-        "certificates",
+    // Whole statements, spelled out, rather than a table name spliced into a
+    // format string: sqlx only takes `&'static str` SQL without an audit marker.
+    for delete in [
+        "DELETE FROM proxy_hosts",
+        "DELETE FROM upstream_pools",
+        "DELETE FROM templates",
+        "DELETE FROM redirect_hosts",
+        "DELETE FROM dead_hosts",
+        "DELETE FROM streams",
+        "DELETE FROM sni_routers",
+        "DELETE FROM dns_credentials",
+        "DELETE FROM bans",
+        "DELETE FROM access_list_users",
+        "DELETE FROM access_list_clients",
+        "DELETE FROM access_lists",
+        "DELETE FROM certificates",
     ] {
-        sqlx::query(&format!("DELETE FROM {table}"))
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(delete).execute(&mut *tx).await?;
     }
 
     // Imported credential profiles keep their ids but arrive WITHOUT secrets
@@ -1801,12 +1853,17 @@ fn pool_servers_json(servers: &[UpstreamServer]) -> String {
     serde_json::to_string(servers).unwrap_or_else(|_| "[]".into())
 }
 
-const UPSTREAM_POOL_COLUMNS: &str =
-    "id, name, servers, method, max_fails, fail_timeout_secs, created_at, updated_at";
+macro_rules! upstream_pool_columns {
+    () => {
+        "id, name, servers, method, max_fails, fail_timeout_secs, created_at, updated_at"
+    };
+}
 
 pub async fn list_upstream_pools(db: &SqlitePool) -> anyhow::Result<Vec<UpstreamPool>> {
-    let rows: Vec<UpstreamPoolRow> = sqlx::query_as(&format!(
-        "SELECT {UPSTREAM_POOL_COLUMNS} FROM upstream_pools ORDER BY id"
+    let rows: Vec<UpstreamPoolRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        upstream_pool_columns!(),
+        " FROM upstream_pools ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -1814,8 +1871,10 @@ pub async fn list_upstream_pools(db: &SqlitePool) -> anyhow::Result<Vec<Upstream
 }
 
 pub async fn get_upstream_pool(db: &SqlitePool, id: i64) -> anyhow::Result<Option<UpstreamPool>> {
-    let row: Option<UpstreamPoolRow> = sqlx::query_as(&format!(
-        "SELECT {UPSTREAM_POOL_COLUMNS} FROM upstream_pools WHERE id = ?"
+    let row: Option<UpstreamPoolRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        upstream_pool_columns!(),
+        " FROM upstream_pools WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
@@ -1936,11 +1995,17 @@ impl TemplateRow {
     }
 }
 
-const TEMPLATE_COLUMNS: &str = "id, kind, name, config, created_at, updated_at";
+macro_rules! template_columns {
+    () => {
+        "id, kind, name, config, created_at, updated_at"
+    };
+}
 
 pub async fn list_templates(db: &SqlitePool) -> anyhow::Result<Vec<Template>> {
-    let rows: Vec<TemplateRow> = sqlx::query_as(&format!(
-        "SELECT {TEMPLATE_COLUMNS} FROM templates ORDER BY id"
+    let rows: Vec<TemplateRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        template_columns!(),
+        " FROM templates ORDER BY id"
     ))
     .fetch_all(db)
     .await?;
@@ -1948,8 +2013,10 @@ pub async fn list_templates(db: &SqlitePool) -> anyhow::Result<Vec<Template>> {
 }
 
 pub async fn get_template(db: &SqlitePool, id: i64) -> anyhow::Result<Option<Template>> {
-    let row: Option<TemplateRow> = sqlx::query_as(&format!(
-        "SELECT {TEMPLATE_COLUMNS} FROM templates WHERE id = ?"
+    let row: Option<TemplateRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        template_columns!(),
+        " FROM templates WHERE id = ?"
     ))
     .bind(id)
     .fetch_optional(db)
