@@ -41,7 +41,7 @@ dependencies = [
  "bcrypt",
  "chacha20poly1305",
  "clap",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "hickory-resolver",
  "http-body-util",
