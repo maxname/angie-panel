@@ -23,10 +23,11 @@ updates:
         update-types:
           - "minor"
           - "patch"
+  # Только корень workspace: apctl — его член, Dependabot сам подтягивает манифесты членов и
+  # общий Cargo.lock. Если указать /backend/apctl отдельной директорией, групповое обновление
+  # путает файлы двух директорий и cargo ищет backend/apctl/apctl/Cargo.toml.
   - package-ecosystem: "cargo"
-    directories:
-      - "/backend"
-      - "/backend/apctl"
+    directory: "/backend"
     schedule:
       interval: "weekly"
       day: "monday"
