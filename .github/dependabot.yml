@@ -1,5 +1,16 @@
 # Обновления зависимостей: раз в неделю, мелкие и патч-версии — одним запросом на экосистему.
 version: 2
+# Прокси Dependabot пускает задания только к хостам из своего allowlist или из `registries:`;
+# остальные получают 403 «egress not allowlisted», а апдейтер выдаёт это за
+# private_source_authentication_failure. docker.angie.software публичный, но в allowlist его нет.
+# Для docker-registry документация требует username и password, поэтому стоят заглушки:
+# реестр отдаёт /v2/, tags/list и манифесты с ними так же, как анонимно (ни 401, ни редиректов).
+registries:
+  angie:
+    type: docker-registry
+    url: https://docker.angie.software
+    username: anonymous
+    password: anonymous
 updates:
   - package-ecosystem: "npm"
     directory: "/frontend"
@@ -27,6 +38,8 @@ updates:
           - "patch"
   - package-ecosystem: "docker"
     directory: "/e2e/angie"
+    registries:
+      - angie
     schedule:
       interval: "weekly"
       day: "monday"
