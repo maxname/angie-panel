@@ -14,15 +14,21 @@ if (!('ResizeObserver' in globalThis)) {
     ResizeObserverStub as unknown as typeof ResizeObserver
 }
 
-// jsdom implements neither the Pointer Capture API nor scrollIntoView, which
-// Radix Select uses when opening its listbox. Stub them so a Select can be
-// driven in tests (open → pick an option).
+// Radix Select uses the Pointer Capture API and scrollIntoView when opening its
+// listbox. jsdom implements Pointer Capture since 31.1.0 but still lacks
+// scrollIntoView, so check and stub each API on its own: a single guard on
+// hasPointerCapture silently skipped the scrollIntoView stub once jsdom gained
+// Pointer Capture, and every Select in the tests stopped opening.
 const proto = globalThis.HTMLElement?.prototype
-if (proto && !proto.hasPointerCapture) {
-  proto.hasPointerCapture = () => false
-  proto.setPointerCapture = () => {}
-  proto.releasePointerCapture = () => {}
-  proto.scrollIntoView = () => {}
+if (proto) {
+  if (!proto.hasPointerCapture) {
+    proto.hasPointerCapture = () => false
+    proto.setPointerCapture = () => {}
+    proto.releasePointerCapture = () => {}
+  }
+  if (!proto.scrollIntoView) {
+    proto.scrollIntoView = () => {}
+  }
 }
 
 // jsdom has no matchMedia. ThemeProvider reads it to follow the OS, and
