@@ -741,4 +741,15 @@ mod password_tests {
     fn dummy_hash_parses() {
         assert!(PasswordHash::new(&dummy_hash()).is_ok());
     }
+
+    /// `api_tokens.token_hash` rows on disk were written with this function;
+    /// a sha2/digest upgrade that changed its output would revoke every token.
+    /// The secret is trimmed first, so this is sha256("abc") (FIPS 180-2).
+    #[test]
+    fn api_token_hash_matches_known_vector() {
+        assert_eq!(
+            hash_api_token(" abc\n"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 }
