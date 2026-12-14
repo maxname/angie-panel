@@ -115,4 +115,15 @@ mod tests {
         assert!(m.hash_matches);
         assert_eq!(m.generator_version, "0.1.0");
     }
+
+    /// A header as already present on disk, hash spelled out rather than
+    /// computed: sha256("hello world\n"). If a hashing dependency upgrade
+    /// changed the digest, every deployed file would suddenly read as drifted.
+    #[test]
+    fn verifies_known_on_disk_header() {
+        let file = "# MANAGED BY angie-panel 0.1.0 \
+                    sha256:a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447\nhello world\n";
+        let m = parse(file).unwrap();
+        assert!(m.hash_matches);
+    }
 }

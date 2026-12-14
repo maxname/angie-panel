@@ -2342,3 +2342,18 @@ fn no_add_header_inside_a_location() {
         }
     }
 }
+
+/// The header hash is sha256 of the body, fixed by a known value
+/// (sha256("hello world\n")) so a sha2/digest upgrade cannot change what
+/// earlier releases wrote to disk without this failing.
+#[test]
+fn header_hash_matches_known_vector() {
+    let out = with_header("hello world\n");
+    let (header, body) = out.split_once('\n').unwrap();
+    assert_eq!(body, "hello world\n");
+    assert!(
+        header
+            .ends_with(" sha256:a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447"),
+        "unexpected header: {header}"
+    );
+}
